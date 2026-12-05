@@ -188,6 +188,7 @@ fun RevisionScreen(repo: Repo, back: () -> Unit) {
 }
 
 // ------------------------------------------------------------------ ПРИХОД
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReceiptScreen(repo: Repo, back: () -> Unit) {
     val scope = rememberCoroutineScope()
