@@ -52,10 +52,11 @@ object Schema {
         SELECT TOP 50
             g.ID AS ID, g.Code AS Code, g.BarCode1 AS BarCode, g.Name AS Name,
             g.Measure1 AS Measure, g.PriceIn AS PriceIn, g.PriceOut1 AS PriceOut,
-            ISNULL((SELECT SUM(a.Qtty) FROM Availability a WHERE a.GoodID = g.ID), 0) AS Stock
+            ISNULL((SELECT SUM(o.Qtty * o.Sign) FROM Operations o WHERE o.GoodID = g.ID), 0) AS Stock
         FROM Goods g
-        WHERE g.BarCode1 = ? OR g.BarCode2 = ? OR g.BarCode3 = ? OR g.Code = ?
-           OR g.Name LIKE ?
+        WHERE ISNULL(g.Deleted, 0) = 0
+          AND (g.BarCode1 = ? OR g.BarCode2 = ? OR g.BarCode3 = ? OR g.Code = ?
+               OR g.Name LIKE ?)
         ORDER BY g.Name
     """.trimIndent()
 
@@ -66,15 +67,14 @@ object Schema {
     /** Параметры: OperType, Acct, GoodID, PartnerID, ObjectID, OperatorID, Qtty, PriceIn, PriceOut */
     val INSERT_OPERATION = """
         INSERT INTO Operations
-            (OperType, Acct, GoodID, PartnerID, ObjectID, OperatorID, Qtty, PriceIn, PriceOut, [Date])
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, GETDATE())
+            (OperType, Acct, GoodID, PartnerID, ObjectID, OperatorID, Qtty, Sign, PriceIn, PriceOut, [Date])
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, GETDATE())
     """.trimIndent()
 
     val UPDATE_PRICES = "UPDATE Goods SET PriceIn = ?, PriceOut1 = ? WHERE ID = ?"
 
     val INSPECT_TABLES = listOf(
-        "Goods", "Operations", "Availability", "Availabilities", "Objects",
-        "Partners", "Users", "Goods_Price_Change", "GoodsGroups", "ItemsGroups",
+        "Store", "Lots", "NextAcct", "Documents", "OperationType", "Registration", "PriceRules", "Payments",
     )
 }
 
@@ -160,6 +160,20 @@ class Repo(private val cfg: DbConfig) {
                     sb.appendLine("  ${r.getString(2)}  ${r.getString(3)}  null=${r.getString(4)}")
                 }
             }
+        }
+        sb.appendLine().appendLine("== Примеры данных ==")
+        for (q in listOf("SELECT * FROM OperationType", "SELECT * FROM NextAcct", "SELECT TOP 3 * FROM Store", "SELECT TOP 3 * FROM Lots")) {
+            sb.appendLine().appendLine(q)
+            try {
+                c.createStatement().use { st ->
+                    st.executeQuery(q).use { r ->
+                        val md = r.metaData
+                        val n = md.columnCount
+                        sb.appendLine((1..n).joinToString(" | ") { md.getColumnName(it) })
+                        while (r.next()) sb.appendLine((1..n).joinToString(" | ") { (r.getString(it) ?: "NULL") })
+                    }
+                }
+            } catch (e: Exception) { sb.appendLine("ошибка: ${e.message}") }
         }
         sb.toString()
     }
