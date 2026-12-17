@@ -188,42 +188,114 @@ fun RevisionScreen(repo: Repo, back: () -> Unit) {
 }
 
 // ------------------------------------------------------------------ ПРИХОД
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ReceiptScreen(repo: Repo, back: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    val cart = remember { mutableStateListOf<ReceiptLine>() }
-    var selected by remember { mutableStateOf<Product?>(null) }
-    var showCart by remember { mutableStateOf(false) }
-    var dryRun by remember { mutableStateOf(true) }
-    var confirm by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
-    var qty by remember { mutableStateOf("") }
-    var priceIn by remember { mutableStateOf("") }
-    var markup by remember { mutableStateOf("") }
-    var priceOut by remember { mutableStateOf("") }
+class EditLine(val product: Product) {
+    var qty by mutableStateOf("1")
+    var priceIn by mutableStateOf(fmt(product.priceIn))
+    var markup by mutableStateOf("")
+    var priceOut by mutableStateOf(fmt(product.priceOut))
 
     fun recalc() {
         val pi = priceIn.num(); val m = markup.num()
         if (pi != null && m != null) priceOut = fmt(pi * (1 + m / 100))
     }
+}
+
+@Composable
+fun LineCard(l: EditLine, onRemove: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(l.product.name, style = MaterialTheme.typography.titleSmall)
+                    Text("В базе: ${fmt(l.product.stock)} ${l.product.measure ?: ""}   Продажа сейчас: ${fmt(l.product.priceOut)}")
+                }
+                TextButton(onClick = onRemove) { Text("✕") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    l.qty, { l.qty = it }, label = { Text("Кол-во") }, singleLine = true,
+                    keyboardOptions = decimal, modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    l.priceIn, { l.priceIn = it; l.recalc() }, label = { Text("Закуп") }, singleLine = true,
+                    keyboardOptions = decimal, modifier = Modifier.weight(1f),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    l.markup, { l.markup = it; l.recalc() }, label = { Text("Наценка %") }, singleLine = true,
+                    keyboardOptions = decimal, modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    l.priceOut, { l.priceOut = it; l.markup = "" }, label = { Text("Продажа") }, singleLine = true,
+                    keyboardOptions = decimal, modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReceiptScreen(repo: Repo, back: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val lines = remember { mutableStateListOf<EditLine>() }
+    var query by remember { mutableStateOf("") }
+    var found by remember { mutableStateOf<List<Product>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var scanning by remember { mutableStateOf(false) }
+    var dryRun by remember { mutableStateOf(true) }
+    var confirm by remember { mutableStateOf(false) }
+    var posting by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+
+    // Добавить товар в список (если уже есть - увеличить количество на 1)
+    fun add(p: Product) {
+        val ex = lines.firstOrNull { it.product.id == p.id }
+        if (ex != null) ex.qty = fmt((ex.qty.num() ?: 0.0) + 1) else lines.add(0, EditLine(p))
+        query = ""; found = emptyList(); error = null; status = null
+    }
+
+    fun search(q: String, fromScan: Boolean) {
+        if (q.isBlank()) return
+        searching = true; error = null
+        scope.launch {
+            val r = io { repo.search(q) }
+            searching = false
+            r.onSuccess { res ->
+                if (fromScan && res.size == 1) add(res[0])
+                else { found = res; if (res.isEmpty()) error = "Ничего не найдено" }
+            }.onFailure { error = it.message ?: it.toString() }
+        }
+    }
+
+    fun readyLines(): List<ReceiptLine>? {
+        val out = mutableListOf<ReceiptLine>()
+        for (l in lines) {
+            val q = l.qty.num(); val pi = l.priceIn.num(); val po = l.priceOut.num()
+            if (q == null || q <= 0 || pi == null || po == null) return null
+            out += ReceiptLine(l.product, q, pi, po)
+        }
+        return out
+    }
 
     fun doPost() {
-        busy = true; status = null
-        val lines = cart.toList()
+        val ready = readyLines()
+        if (ready == null || ready.isEmpty()) { status = "Проверьте количество и цены во всех строках"; return }
+        posting = true; status = null
         scope.launch {
-            val r = io { repo.postReceipt(lines, dryRun) }
-            busy = false
-            r.onSuccess { status = it; if (!dryRun) cart.clear() }
+            val r = io { repo.postReceipt(ready, dryRun) }
+            posting = false
+            r.onSuccess { status = it; if (!dryRun) lines.clear() }
                 .onFailure { status = "Ошибка (откат, в базе ничего не изменено): ${it.message ?: it}" }
         }
     }
 
-    BackHandler(enabled = selected != null || showCart) {
-        if (selected != null) selected = null else showCart = false
-    }
+    if (scanning) ScannerDialog(
+        onResult = { scanning = false; query = it; search(it, true) },
+        onClose = { scanning = false },
+    )
 
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
@@ -233,72 +305,63 @@ fun ReceiptScreen(repo: Repo, back: () -> Unit) {
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
     )
 
-    Page(
-        "Приход", { if (selected != null) selected = null else if (showCart) showCart = false else back() },
-        actions = { TextButton(onClick = { showCart = true; selected = null }) { Text("Список (${cart.size})") } },
-    ) { pad ->
-        val p = selected
-        when {
-            showCart -> Column(Modifier.padding(pad).padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (cart.isEmpty()) Text("Список пуст")
-                cart.forEachIndexed { i, l ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(l.product.name, style = MaterialTheme.typography.titleSmall)
-                                Text("${fmt(l.qty)} × закуп ${fmt(l.priceIn)} → продажа ${fmt(l.priceOut)}")
+    Page("Приход", back) { pad ->
+        Column(Modifier.padding(pad).padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it }, modifier = Modifier.weight(1f), singleLine = true,
+                    label = { Text("Добавить товар: название, код, штрихкод") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { search(query, false) }),
+                )
+                Button(onClick = { scanning = true }) { Text("Скан") }
+            }
+            if (searching) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+            if (found.isNotEmpty()) {
+                Text("Найдено - нажмите, чтобы добавить в приход:", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 6.dp))
+                LazyColumn(Modifier.heightIn(max = 230.dp)) {
+                    items(found, key = { it.id }) { prod ->
+                        Card(onClick = { add(prod) }, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                            Column(Modifier.padding(10.dp)) {
+                                Text(prod.name, style = MaterialTheme.typography.titleSmall)
+                                Text("В базе: ${fmt(prod.stock)} ${prod.measure ?: ""}   Закуп: ${fmt(prod.priceIn)}   Продажа: ${fmt(prod.priceOut)}")
                             }
-                            TextButton(onClick = { cart.removeAt(i) }) { Text("✕") }
                         }
                     }
                 }
-                Text("Сумма закупки: ${fmt(cart.sumOf { it.qty * it.priceIn })}", style = MaterialTheme.typography.titleMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = dryRun, onCheckedChange = { dryRun = it })
-                    Spacer(Modifier.width(8.dp))
-                    Text("Пробный режим (ничего не записывать)")
-                }
-                Button(
-                    enabled = cart.isNotEmpty() && !busy,
-                    onClick = { if (dryRun) doPost() else confirm = true },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (dryRun) "Проверить приход" else "Записать приход в базу") }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                status?.let { Text(it) }
             }
 
-            p == null -> ProductSearch(repo, Modifier.padding(pad).padding(12.dp)) { prod ->
-                Card(
-                    onClick = {
-                        selected = prod; qty = ""; markup = ""
-                        priceIn = fmt(prod.priceIn); priceOut = fmt(prod.priceOut)
-                    },
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                ) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(prod.name, style = MaterialTheme.typography.titleMedium)
-                        Text("В базе: ${fmt(prod.stock)} ${prod.measure ?: ""}   Закуп: ${fmt(prod.priceIn)}   Продажа: ${fmt(prod.priceOut)}")
-                    }
+            Spacer(Modifier.height(6.dp))
+            if (lines.isEmpty()) {
+                Text(
+                    "Список пуст. Найдите товар или отсканируйте штрихкод, он добавится в список. Повторный скан того же товара увеличивает количество на 1.",
+                    modifier = Modifier.weight(1f).padding(8.dp),
+                )
+            } else {
+                LazyColumn(Modifier.weight(1f)) {
+                    items(lines, key = { it.product.id }) { l -> LineCard(l) { lines.remove(l) } }
                 }
             }
 
-            else -> Column(Modifier.padding(pad).padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(p.name, style = MaterialTheme.typography.titleLarge)
-                Text("Сейчас в базе: ${fmt(p.stock)} ${p.measure ?: ""}   Текущая цена продажи: ${fmt(p.priceOut)}")
-                OutlinedTextField(qty, { qty = it }, label = { Text("Количество привезено") }, singleLine = true, keyboardOptions = decimal, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(priceIn, { priceIn = it; recalc() }, label = { Text("Приходная цена") }, singleLine = true, keyboardOptions = decimal, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(markup, { markup = it; recalc() }, label = { Text("Наценка, % (необязательно)") }, singleLine = true, keyboardOptions = decimal, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(priceOut, { priceOut = it; markup = "" }, label = { Text("Цена продажи") }, singleLine = true, keyboardOptions = decimal, modifier = Modifier.fillMaxWidth())
-                val ok = (qty.num() ?: 0.0) > 0 && priceIn.num() != null && priceOut.num() != null
-                Button(
-                    enabled = ok,
-                    onClick = {
-                        cart += ReceiptLine(p, qty.num()!!, priceIn.num()!!, priceOut.num()!!)
-                        selected = null
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Добавить в приход") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val total = lines.sumOf { (it.qty.num() ?: 0.0) * (it.priceIn.num() ?: 0.0) }
+                Text("Позиций: ${lines.size}   Сумма закупки: ${fmt(total)}", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                if (lines.isNotEmpty()) TextButton(onClick = { lines.clear(); status = null }) { Text("Очистить") }
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = dryRun, onCheckedChange = { dryRun = it })
+                Spacer(Modifier.width(8.dp))
+                Text("Пробный режим (ничего не записывать)")
+            }
+            if (posting) LinearProgressIndicator(Modifier.fillMaxWidth())
+            status?.let { Text(it) }
+            Button(
+                enabled = lines.isNotEmpty() && !posting,
+                onClick = { if (dryRun) doPost() else confirm = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (dryRun) "Проверить приход" else "Записать приход в базу") }
         }
     }
 }
