@@ -122,7 +122,7 @@ fun SettingsScreen(cfg: DbConfig, onSave: (DbConfig) -> Unit, back: () -> Unit) 
 
 // ------------------------------------------------------------------ ПОИСК
 @Composable
-fun ProductSearch(repo: Repo, modifier: Modifier = Modifier, itemContent: @Composable (Product) -> Unit) {
+fun ProductSearch(repo: Repo, modifier: Modifier = Modifier, withSales: Boolean = false, itemContent: @Composable (Product) -> Unit) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var found by remember { mutableStateOf<List<Product>>(emptyList()) }
@@ -134,7 +134,7 @@ fun ProductSearch(repo: Repo, modifier: Modifier = Modifier, itemContent: @Compo
         if (q.isBlank()) return
         busy = true; error = null
         scope.launch {
-            val r = io { repo.search(q) }
+            val r = io { repo.search(q, withSales) }
             busy = false
             r.onSuccess { found = it; if (it.isEmpty()) error = "Ничего не найдено" }
                 .onFailure { error = it.message ?: it.toString() }
@@ -168,12 +168,13 @@ fun ProductSearch(repo: Repo, modifier: Modifier = Modifier, itemContent: @Compo
 fun RevisionScreen(repo: Repo, back: () -> Unit) {
     val counted = remember { mutableStateMapOf<Int, String>() }
     Page("Ревизия", back) { pad ->
-        ProductSearch(repo, Modifier.padding(pad).padding(12.dp)) { p ->
+        ProductSearch(repo, Modifier.padding(pad).padding(12.dp), withSales = true) { p ->
             Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(p.name, style = MaterialTheme.typography.titleMedium)
                     Text("Код: ${p.code ?: "—"}   ШК: ${p.barcode ?: "—"}")
                     Text("В базе: ${fmt(p.stock)} ${p.measure ?: ""}", style = MaterialTheme.typography.titleLarge)
+                    Text("Продано: за месяц (30 дн.) ${fmt(p.soldMonth)}  •  за год (365 дн.) ${fmt(p.soldYear)} ${p.measure ?: ""}")
                     Text("Закуп: ${fmt(p.priceIn)}   Продажа: ${fmt(p.priceOut)}")
                     OutlinedTextField(
                         value = counted[p.id] ?: "", onValueChange = { counted[p.id] = it },
@@ -370,9 +371,16 @@ fun ReceiptScreen(repo: Repo, back: () -> Unit) {
 @Composable
 fun InspectScreen(repo: Repo, back: () -> Unit) {
     val ctx = LocalContext.current
-    var text by remember { mutableStateOf("Загрузка…") }
+    var text by remember { mutableStateOf("") }
+    var progress by remember { mutableStateOf("Запуск…") }
     LaunchedEffect(Unit) {
-        text = io { repo.inspect() }.fold({ it }, { "Ошибка: ${it.message ?: it}" })
+        val steps = repo.inspectSteps()
+        steps.forEachIndexed { i, (title, job) ->
+            progress = "Шаг ${i + 1} из ${steps.size}: $title…"
+            val r = io { job() }
+            text += "\n=== $title ===\n" + r.fold({ it }, { "ошибка: ${it.message ?: it}" }) + "\n"
+        }
+        progress = "Готово"
     }
     Page(
         "Структура БД", back,
@@ -383,8 +391,10 @@ fun InspectScreen(repo: Repo, back: () -> Unit) {
             }) { Text("Поделиться") }
         },
     ) { pad ->
-        SelectionContainer {
-            Text(text, Modifier.padding(pad).padding(12.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.padding(pad).padding(12.dp)) {
+            Text(progress, style = MaterialTheme.typography.titleSmall)
+            if (progress != "Готово") LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 4.dp))
+            Text(text, Modifier.weight(1f).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
