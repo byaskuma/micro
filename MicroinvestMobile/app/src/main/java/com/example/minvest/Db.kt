@@ -47,12 +47,19 @@ class ConfigStore(ctx: Context) {
 //  Если имена таблиц/колонок у вас другие, правятся только строки ниже.
 // ---------------------------------------------------------------------------
 object Schema {
+    /** Тип операции «Продажа» в Operations (ПРОВЕРИТЬ по таблице OperationType / диагностике). */
+    const val SALE_OPER_TYPE = 2
+
+    private const val SALES_COLS = """,
+            ISNULL((SELECT SUM(o.Qtty) FROM Operations o WHERE o.GoodID = g.ID AND o.OperType = $SALE_OPER_TYPE AND o.[Date] >= DATEADD(day, -30, GETDATE())), 0) AS Sold30,
+            ISNULL((SELECT SUM(o.Qtty) FROM Operations o WHERE o.GoodID = g.ID AND o.OperType = $SALE_OPER_TYPE AND o.[Date] >= DATEADD(day, -365, GETDATE())), 0) AS Sold365"""
+
     /** Поиск: точный штрихкод/код ИЛИ часть названия. Параметры: 1-4 = текст, 5 = %название%. */
-    val SEARCH_SQL = """
+    fun searchSql(withSales: Boolean): String = """
         SELECT TOP 50
             g.ID AS ID, g.Code AS Code, g.BarCode1 AS BarCode, g.Name AS Name,
             g.Measure1 AS Measure, g.PriceIn AS PriceIn, g.PriceOut1 AS PriceOut,
-            ISNULL((SELECT SUM(o.Qtty * o.Sign) FROM Operations o WHERE o.GoodID = g.ID), 0) AS Stock
+            ISNULL((SELECT SUM(o.Qtty * o.Sign) FROM Operations o WHERE o.GoodID = g.ID), 0) AS Stock${if (withSales) SALES_COLS else ""}
         FROM Goods g
         WHERE ISNULL(g.Deleted, 0) = 0
           AND (g.BarCode1 = ? OR g.BarCode2 = ? OR g.BarCode3 = ? OR g.Code = ?
@@ -82,6 +89,7 @@ object Schema {
 data class Product(
     val id: Int, val code: String?, val barcode: String?, val name: String,
     val measure: String?, val priceIn: Double, val priceOut: Double, val stock: Double,
+    val soldMonth: Double = 0.0, val soldYear: Double = 0.0,
 )
 
 data class ReceiptLine(val product: Product, val qty: Double, val priceIn: Double, val priceOut: Double)
@@ -117,10 +125,10 @@ class Repo(private val cfg: DbConfig) {
         }
     }
 
-    fun search(q: String): List<Product> = open().use { c ->
+    fun search(q: String, withSales: Boolean = false): List<Product> = open().use { c ->
         val t = q.trim()
         val like = "%" + t.replace(Regex("\\s+"), "%") + "%"
-        c.prepareStatement(Schema.SEARCH_SQL).use { ps ->
+        c.prepareStatement(Schema.searchSql(withSales)).use { ps ->
             for (i in 1..4) ps.setString(i, t)
             ps.setString(5, like)
             ps.executeQuery().use { r ->
@@ -130,52 +138,46 @@ class Repo(private val cfg: DbConfig) {
                     name = r.getString("Name") ?: "", measure = r.getString("Measure"),
                     priceIn = r.getDouble("PriceIn"), priceOut = r.getDouble("PriceOut"),
                     stock = r.getDouble("Stock"),
+                    soldMonth = if (withSales) r.getDouble("Sold30") else 0.0,
+                    soldYear = if (withSales) r.getDouble("Sold365") else 0.0,
                 )
                 out
             }
         }
     }
 
-    /** Выводит список таблиц и колонок ключевых таблиц - чтобы сверить схему. */
-    fun inspect(): String = open().use { c ->
-        val sb = StringBuilder("== Таблицы ==\n")
+    private fun dump(sql: String, timeoutSec: Int = 15): String = open().use { c ->
         c.createStatement().use { st ->
-            st.executeQuery("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME").use { r ->
-                val names = mutableListOf<String>()
-                while (r.next()) names += r.getString(1)
-                sb.appendLine(names.joinToString(", "))
+            st.queryTimeout = timeoutSec
+            st.executeQuery(sql).use { r ->
+                val md = r.metaData
+                val n = md.columnCount
+                val sb = StringBuilder()
+                sb.appendLine((1..n).joinToString(" | ") { md.getColumnName(it) })
+                var rows = 0
+                while (r.next() && rows < 300) {
+                    sb.appendLine((1..n).joinToString(" | ") { (r.getString(it) ?: "NULL").take(60) })
+                    rows++
+                }
+                sb.toString()
             }
         }
-        sb.appendLine().appendLine("== Колонки ==")
+    }
+
+    /** Диагностика по шагам: каждый шаг отдельным запросом, с таймаутом и без блокировок. */
+    fun inspectSteps(): List<Pair<String, () -> String>> {
         val inList = Schema.INSPECT_TABLES.joinToString(",") { "'$it'" }
-        c.createStatement().use { st ->
-            st.executeQuery(
-                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS " +
-                    "WHERE TABLE_NAME IN ($inList) ORDER BY TABLE_NAME, ORDINAL_POSITION"
-            ).use { r ->
-                var last = ""
-                while (r.next()) {
-                    val t = r.getString(1)
-                    if (t != last) { sb.appendLine().appendLine("[$t]"); last = t }
-                    sb.appendLine("  ${r.getString(2)}  ${r.getString(3)}  null=${r.getString(4)}")
-                }
-            }
-        }
-        sb.appendLine().appendLine("== Примеры данных ==")
-        for (q in listOf("SELECT * FROM OperationType", "SELECT * FROM NextAcct", "SELECT TOP 3 * FROM Store", "SELECT TOP 3 * FROM Lots")) {
-            sb.appendLine().appendLine(q)
-            try {
-                c.createStatement().use { st ->
-                    st.executeQuery(q).use { r ->
-                        val md = r.metaData
-                        val n = md.columnCount
-                        sb.appendLine((1..n).joinToString(" | ") { md.getColumnName(it) })
-                        while (r.next()) sb.appendLine((1..n).joinToString(" | ") { (r.getString(it) ?: "NULL") })
-                    }
-                }
-            } catch (e: Exception) { sb.appendLine("ошибка: ${e.message}") }
-        }
-        sb.toString()
+        return listOf(
+            "Таблицы" to { dump("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME") },
+            "Колонки таблиц" to { dump("SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ($inList) ORDER BY TABLE_NAME, ORDINAL_POSITION") },
+            "OperationType" to { dump("SELECT * FROM OperationType WITH (NOLOCK)") },
+            "NextAcct" to { dump("SELECT * FROM NextAcct WITH (NOLOCK)") },
+            "Типы операций в Operations" to { dump("SELECT OperType, Sign, COUNT(*) AS Cnt, MIN([Date]) AS FirstDate, MAX([Date]) AS LastDate FROM Operations WITH (NOLOCK) GROUP BY OperType, Sign ORDER BY OperType, Sign", 40) },
+            "Store (3 строки)" to { dump("SELECT TOP 3 * FROM Store WITH (NOLOCK)") },
+            "Lots (3 строки)" to { dump("SELECT TOP 3 * FROM Lots WITH (NOLOCK)") },
+            "Documents (3 строки)" to { dump("SELECT TOP 3 * FROM Documents WITH (NOLOCK)") },
+            "Последние приходы (4 строки)" to { dump("SELECT TOP 4 * FROM Operations WITH (NOLOCK) WHERE OperType = ${Schema.OPER_TYPE_PURCHASE} ORDER BY ID DESC", 30) },
+        )
     }
 
     /** Приход. dryRun = true - в базу ничего не пишем, только показываем, что было бы записано. */
